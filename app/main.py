@@ -9,6 +9,7 @@ from pydantic import BaseModel
 import datetime as dt
 from pathlib import Path
 
+from app import storage
 from app.agent import run_agent
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
@@ -37,9 +38,23 @@ class Summary(BaseModel):
     layout: str | None = None  # which bank layout read the statement, e.g. "RBC chequing"
 
 class ParsedStatement(BaseModel):
+    id: int | None = None  # its id in the saved history
     filename: str
-    summary: Summary    
+    summary: Summary
     transactions: list[Transaction]
+    duplicate_of: str | None = None  # file name of the saved copy, when this statement was saved before
+
+
+@app.get("/statements", response_model=list[ParsedStatement])
+def saved_statements():
+    """Every statement saved so far, oldest upload first."""
+    return storage.list_statements()
+
+
+@app.delete("/statements/{statement_id}", status_code=204)
+def forget_statement(statement_id: int):
+    if not storage.delete_statement(statement_id):
+        raise HTTPException(404, "No saved statement with this id")
 
 
 @app.post("/statements/parse", response_model=ParsedStatement)
@@ -65,16 +80,21 @@ def parse_uploaded_statement(
 
     df = out["df"]
     summary = Summary(**out)
+    filename = file.filename or "statement.pdf"
+    transactions = [Transaction(**t) for t in df.assign(date=df["date"].dt.date).to_dict(orient="records")]
+
+    # Remember it, unless the same statement was saved before.
+    statement_id, duplicate_of = storage.save_statement(
+        filename, summary.model_dump(), [t.model_dump() for t in transactions]
+    )
 
     if format == "csv":
-        name = (file.filename or "statement").rsplit(".", 1)[0]
+        name = filename.rsplit(".", 1)[0]
         return Response(df.to_csv(index=False, date_format="%Y-%m-%d"), media_type="text/csv",
                         headers={"Content-Disposition": f'attachment; filename="{name}.csv"'})
 
-    df = df.assign(date=df["date"].dt.date, posted=df["posted"].dt.date)
-    return ParsedStatement(filename=file.filename or "statement.pdf", 
-                        summary=summary,
-                        transactions=df.to_dict(orient="records"))
+    return ParsedStatement(id=statement_id, filename=filename, summary=summary,
+                           transactions=transactions, duplicate_of=duplicate_of)
 
 def main():
     import uvicorn

@@ -50,7 +50,9 @@
   td.description { white-space: normal; min-width: 200px; }
   .statements { margin-bottom: 20px; }
   .statements td.error { color: var(--bad); white-space: normal; }
-  .statements td.duplicate { color: var(--muted); white-space: normal; }
+  .remove { padding: 3px 10px; background: none; border: 1px solid var(--line); color: var(--muted); font-size: 13px; font-weight: 500; }
+  .remove:hover { color: var(--bad); border-color: var(--bad); }
+  .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .source { max-width: 170px; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 14px; }
   table.single .source { display: none; }
   [hidden] { display: none; }
@@ -80,11 +82,11 @@
 <body>
 <main>
   <h1>🍋 LemonADE</h1>
-  <p class="tagline">Upload one or more statements to see your expenses.</p>
+  <p class="tagline">Add your statements to see your expenses. They're saved on this computer, so you can keep adding more.</p>
 
   <form id="upload">
     <input id="file" type="file" accept="application/pdf,.pdf" multiple required aria-label="Statement PDFs">
-    <button id="submit" type="submit">Read statements</button>
+    <button id="submit" type="submit">Add statements</button>
   </form>
   <p id="status" role="status"></p>
 
@@ -117,7 +119,7 @@
     <div class="table-wrap statements">
       <table>
         <thead>
-          <tr><th>Statement</th><th>Bank</th><th class="amount">Spending</th><th class="amount">Transactions</th><th class="amount">Previous balance</th><th class="amount">New balance</th><th>Adds up</th></tr>
+          <tr><th>Statement</th><th>Bank</th><th class="amount">Spending</th><th class="amount">Transactions</th><th class="amount">Previous balance</th><th class="amount">New balance</th><th>Adds up</th><th><span class="visually-hidden">Remove</span></th></tr>
         </thead>
         <tbody id="statement-rows"></tbody>
       </table>
@@ -140,7 +142,9 @@
 <script>
   const $ = (id) => document.getElementById(id);
   const EXPENSE_KINDS = ["purchase", "fee"];  // the same kinds the Spending total counts
-  let statements = [];  // one { filename, summary, transactions } or { filename, error } per upload
+  // Saved statements { id, filename, summary, transactions }, oldest first, then this visit's
+  // failed uploads { filename, error }, which aren't saved.
+  let statements = [];
   let allTransactions = [];
   const money = (n) => n == null
     ? "–"
@@ -157,16 +161,18 @@
     const tr = document.createElement("tr");
     if (s.error) {
       const reason = cell(s.error, "error");
-      reason.colSpan = 6;
+      reason.colSpan = 7;
       tr.append(cell(s.filename, "description"), reason);
       return tr;
     }
-    if (s.duplicateOf) {
-      const reason = cell(`Same statement as ${s.duplicateOf}, so it isn't counted again.`, "duplicate");
-      reason.colSpan = 6;
-      tr.append(cell(s.filename, "description"), reason);
-      return tr;
-    }
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "remove";
+    remove.textContent = "Remove";
+    remove.setAttribute("aria-label", `Remove ${s.filename}`);
+    remove.addEventListener("click", () => forget(s));
+    const actions = document.createElement("td");
+    actions.append(remove);
     tr.append(
       cell(s.filename, "description"),
       cell(s.summary.layout ?? "–"),
@@ -175,8 +181,21 @@
       cell(money(s.summary.opening_balance), "amount"),
       cell(money(s.summary.closing_balance), "amount"),
       cell(addsUp(s.summary)),
+      actions,
     );
     return tr;
+  }
+
+  async function forget(s) {
+    if (!confirm(`Remove ${s.filename} and its ${s.summary.transaction_count} transactions from your history?`)) return;
+    const response = await fetch(`/statements/${s.id}`, { method: "DELETE" }).catch(() => null);
+    if (!response?.ok && response?.status !== 404) {
+      setStatus(`Couldn't remove ${s.filename}. Is the server running?`, true);
+      return;
+    }
+    statements = statements.filter((other) => other !== s);
+    setStatus(`Removed ${s.filename}.`);
+    showResults();
   }
 
   function addsUp(summary) {
@@ -184,27 +203,12 @@
     return summary.gap == null ? "⚠ No" : `⚠ Off by ${money(Math.abs(summary.gap))}`;
   }
 
-  // The same statement uploaded twice, even under another file name: same bank,
-  // same balances, same transactions.
-  function fingerprint(s) {
-    const { layout, opening_balance, closing_balance } = s.summary;
-    return JSON.stringify([layout, opening_balance, closing_balance,
-                           s.transactions.map((t) => [t.date, t.amount, t.description])]);
-  }
-
-  // Mark every later copy of a statement with the file name of the first one.
-  function markDuplicates() {
-    const firstWith = new Map();
-    for (const s of statements.filter((s) => !s.error)) {
-      const key = fingerprint(s);
-      s.duplicateOf = firstWith.get(key);
-      if (!firstWith.has(key)) firstWith.set(key, s.filename);
-    }
-  }
-
   function showResults() {
-    markDuplicates();
-    const parsed = statements.filter((s) => !s.error && !s.duplicateOf);
+    if (!statements.length) {
+      $("results").hidden = true;
+      return;
+    }
+    const parsed = statements.filter((s) => !s.error);
     const unbalanced = parsed.filter((s) => !s.summary.reconciled).length;
 
     $("spending").textContent = money(parsed.reduce((sum, s) => sum + s.summary.total_spending, 0));
@@ -377,30 +381,53 @@
     const files = [...$("file").files];
 
     $("submit").disabled = true;
-    $("results").hidden = true;
-    statements = [];
-    let done = 0;
+    let done = 0, added = 0, failed = 0;
+    const alreadySaved = [];
     setStatus(`Reading ${files.length} statement${files.length > 1 ? "s" : ""}…`);
 
     // All at once: known banks take about a second each. Statements from a bank we don't
     // know yet go to the local model and take longer, but they no longer hold up the rest.
-    await Promise.all(files.map(async (file, i) => {
+    // New statements are added to the history; nothing already shown is replaced.
+    await Promise.all(files.map(async (file) => {
       const result = await readStatement(file);
-      statements.push({ ...result, order: i });
-      statements.sort((a, b) => a.order - b.order);  // keep the order the files were picked in
+      if (result.error) {
+        failed += 1;
+        statements.push(result);
+      } else if (result.duplicate_of) {
+        alreadySaved.push(result.filename === result.duplicate_of
+          ? result.filename : `${result.filename} (same as ${result.duplicate_of})`);
+      } else {
+        added += 1;
+        statements.push(result);
+      }
+      // saved statements first, oldest upload first, then failed uploads
+      statements.sort((a, b) => (a.id ?? Infinity) - (b.id ?? Infinity));
       done += 1;
       if (done < files.length) setStatus(`Read ${done} of ${files.length} statements…`);
       showResults();  // show each statement as soon as it's ready
     }));
 
-    const failed = statements.filter((s) => s.error).length;
-    const duplicates = statements.filter((s) => s.duplicateOf).length;
     setStatus([
-      failed ? `Couldn't read ${failed} of ${files.length} statements.` : "",
-      duplicates ? `Skipped ${duplicates} duplicate statement${duplicates > 1 ? "s" : ""}.` : "",
+      added ? `Added ${added} statement${added > 1 ? "s" : ""}.` : "",
+      alreadySaved.length ? `Already saved, so not added again: ${alreadySaved.join(", ")}.` : "",
+      failed ? `Couldn't read ${failed} of ${files.length}.` : "",
     ].filter(Boolean).join(" "), failed > 0);
+    $("upload").reset();
     $("submit").disabled = false;
   });
+
+  // Show the saved history as soon as the page opens.
+  async function loadHistory() {
+    try {
+      const response = await fetch("/statements");
+      if (!response.ok) throw new Error();
+      statements = await response.json();
+      showResults();
+    } catch {
+      setStatus("Couldn't load your saved statements. Is the server running?", true);
+    }
+  }
+  loadHistory();
 
   async function readStatement(file) {
     const body = new FormData();
