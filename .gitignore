@@ -6,6 +6,8 @@ app/data/statements/*
 app/data/parsed/*
 !app/data/**/.gitkeep
 *.pdf
+data/
+*.db
 app/files/page_*.png
 files/
 

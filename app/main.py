@@ -4,7 +4,7 @@ from fastapi import FastAPI, UploadFile, HTTPException
 from fastapi.responses import FileResponse, Response
 from openai import APIConnectionError
 from pdfplumber.utils.exceptions import PdfminerException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import datetime as dt
 from pathlib import Path
@@ -57,6 +57,36 @@ def forget_statement(statement_id: int):
         raise HTTPException(404, "No saved statement with this id")
 
 
+class TransferRule(BaseModel):
+    id: int
+    pattern: str
+
+
+class NewTransferRule(BaseModel):
+    # at least 3 characters, so a rule can't match nearly every transaction
+    pattern: str = Field(min_length=3, max_length=80)
+
+
+@app.get("/transfer-rules", response_model=list[TransferRule])
+def transfer_rules():
+    """Text that marks a transaction as a transfer between your own accounts."""
+    return storage.list_transfer_rules()
+
+
+@app.post("/transfer-rules", response_model=TransferRule)
+def add_transfer_rule(rule: NewTransferRule):
+    pattern = rule.pattern.strip()
+    if len(pattern) < 3:
+        raise HTTPException(422, "Use at least 3 characters")
+    return storage.add_transfer_rule(pattern)
+
+
+@app.delete("/transfer-rules/{rule_id}", status_code=204)
+def forget_transfer_rule(rule_id: int):
+    if not storage.delete_transfer_rule(rule_id):
+        raise HTTPException(404, "No transfer rule with this id")
+
+
 @app.post("/statements/parse", response_model=ParsedStatement)
 def parse_uploaded_statement(
     file: UploadFile,
@@ -93,8 +123,8 @@ def parse_uploaded_statement(
         return Response(df.to_csv(index=False, date_format="%Y-%m-%d"), media_type="text/csv",
                         headers={"Content-Disposition": f'attachment; filename="{name}.csv"'})
 
-    return ParsedStatement(id=statement_id, filename=filename, summary=summary,
-                           transactions=transactions, duplicate_of=duplicate_of)
+    # Answer with the saved version, so transfer rules apply just as in the history.
+    return ParsedStatement(**storage.get_statement(statement_id), duplicate_of=duplicate_of)
 
 def main():
     import uvicorn

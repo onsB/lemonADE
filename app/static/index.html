@@ -52,6 +52,16 @@
   .statements td.error { color: var(--bad); white-space: normal; }
   .remove { padding: 3px 10px; background: none; border: 1px solid var(--line); color: var(--muted); font-size: 13px; font-weight: 500; }
   .remove:hover { color: var(--bad); border-color: var(--bad); }
+  .mark-transfer { padding: 2px 8px; background: none; border: 1px solid var(--line); color: var(--muted); font-size: 12px; font-weight: 500; }
+  .mark-transfer:hover { color: var(--text); border-color: var(--muted); }
+  .rules { margin-bottom: 20px; padding: 16px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+  .rules h2 { margin: 0; font-size: 17px; }
+  .rules .note { margin: 2px 0 10px; color: var(--muted); font-size: 13px; }
+  .rules ul { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; list-style: none; }
+  .rules li { display: flex; align-items: center; gap: 4px; padding: 3px 4px 3px 12px; border: 1px solid var(--line); border-radius: 999px; font-size: 14px; }
+  .rules li.empty { padding: 0; border: 0; color: var(--muted); }
+  .rules li button { padding: 0 8px; background: none; color: var(--muted); font-size: 16px; line-height: 1.4; }
+  .rules li button:hover { color: var(--bad); }
   .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .source { max-width: 170px; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 14px; }
   table.single .source { display: none; }
@@ -124,6 +134,12 @@
         <tbody id="statement-rows"></tbody>
       </table>
     </div>
+    <section class="rules" aria-labelledby="rules-title">
+      <h2 id="rules-title">Transfers between your own accounts</h2>
+      <p class="note">Transactions whose description contains one of these count as transfers, not spending.
+        Use "Transfer" on a transaction below to add one.</p>
+      <ul id="rule-list"></ul>
+    </section>
     <div class="table-tools">
       <label><input id="expenses-only" type="checkbox" checked> Expenses only</label>
       <span id="showing"></span>
@@ -131,7 +147,7 @@
     <div class="table-wrap">
       <table id="transactions">
         <thead>
-          <tr><th>Date</th><th>Description</th><th class="source">Statement</th><th>Type</th><th class="amount">Amount</th></tr>
+          <tr><th>Date</th><th>Description</th><th class="source">Statement</th><th>Type</th><th class="amount">Amount</th><th><span class="visually-hidden">Mark as transfer</span></th></tr>
         </thead>
         <tbody id="rows"></tbody>
       </table>
@@ -239,16 +255,85 @@
 
     $("rows").replaceChildren(...shown.map((t) => {
       const tr = document.createElement("tr");
+      const action = document.createElement("td");
+      if (t.kind !== "transfer") {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "mark-transfer";
+        button.textContent = "Transfer";
+        button.title = "This is money moving between my own accounts";
+        button.setAttribute("aria-label", `Mark ${t.description} as a transfer between my own accounts`);
+        button.addEventListener("click", () => markAsTransfer(t.description));
+        action.append(button);
+      }
       tr.append(
         cell(t.date),
         cell(t.description, "description"),
         cell(t.source, "source"),
         cell(t.kind),
         cell(money(t.amount), "amount"),
+        action,
       );
       return tr;
     }));
     $("showing").textContent = `Showing ${shown.length} of ${allTransactions.length}`;
+  }
+
+  // --- transfers between your own accounts ---
+
+  let transferRules = [];  // [{ id, pattern }]
+
+  function renderRules() {
+    if (!transferRules.length) {
+      const empty = document.createElement("li");
+      empty.className = "empty";
+      empty.textContent = "None yet.";
+      $("rule-list").replaceChildren(empty);
+      return;
+    }
+    $("rule-list").replaceChildren(...transferRules.map((rule) => {
+      const li = document.createElement("li");
+      const text = document.createElement("span");
+      text.textContent = rule.pattern;
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.textContent = "×";
+      remove.setAttribute("aria-label", `Stop treating "${rule.pattern}" as a transfer`);
+      remove.addEventListener("click", () => removeRule(rule));
+      li.append(text, remove);
+      return li;
+    }));
+  }
+
+  async function markAsTransfer(description) {
+    const pattern = prompt(
+      "Every transaction whose description contains this text will count as a transfer " +
+      "between your own accounts, not as spending.\n\n" +
+      "Shorten it to the part that names your account (for example the account's name):",
+      description,
+    );
+    if (pattern == null || !pattern.trim()) return;
+    const response = await fetch("/transfer-rules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pattern: pattern.trim() }),
+    }).catch(() => null);
+    if (!response?.ok) {
+      setStatus(response ? "Use at least 3 characters." : "Couldn't save the rule. Is the server running?", true);
+      return;
+    }
+    setStatus(`Transactions containing "${pattern.trim()}" now count as transfers.`);
+    await loadHistory();  // spending and the chart change for every statement
+  }
+
+  async function removeRule(rule) {
+    const response = await fetch(`/transfer-rules/${rule.id}`, { method: "DELETE" }).catch(() => null);
+    if (!response?.ok && response?.status !== 404) {
+      setStatus("Couldn't remove the rule. Is the server running?", true);
+      return;
+    }
+    setStatus(`Transactions containing "${rule.pattern}" count as spending again.`);
+    await loadHistory();
   }
 
   $("expenses-only").addEventListener("change", renderRows);
@@ -416,12 +501,18 @@
     $("submit").disabled = false;
   });
 
-  // Show the saved history as soon as the page opens.
+  // Show the saved history as soon as the page opens, and again after a transfer rule changes.
   async function loadHistory() {
     try {
-      const response = await fetch("/statements");
-      if (!response.ok) throw new Error();
-      statements = await response.json();
+      const [saved, rules] = await Promise.all(["/statements", "/transfer-rules"].map(async (url) => {
+        const response = await fetch(url);
+        if (!response.ok) throw new Error();
+        return response.json();
+      }));
+      // keep this visit's failed uploads, which aren't saved
+      statements = [...saved, ...statements.filter((s) => s.error)];
+      transferRules = rules;
+      renderRules();
       showResults();
     } catch {
       setStatus("Couldn't load your saved statements. Is the server running?", true);
