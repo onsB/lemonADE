@@ -9,11 +9,14 @@
     color-scheme: light dark;
     --bg: #fbfaf5; --card: #ffffff; --text: #24231e; --muted: #6f6d62;
     --line: #e6e3d6; --accent: #f2cf3b; --good: #2f7a4b; --bad: #b3372f;
+    --bar: #b8860b;  /* a deeper lemon: plain lemon yellow is too faint on white (1.5:1) */
+    --hover: #f6f3e7;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #1a1a17; --card: #24241f; --text: #f0eee4; --muted: #a5a294;
       --line: #3a3932; --good: #6cc48d; --bad: #ef8a81;
+      --bar: #f2cf3b; --hover: #2e2e28;
     }
   }
   * { box-sizing: border-box; }
@@ -50,6 +53,27 @@
   .source { max-width: 170px; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 14px; }
   table.single .source { display: none; }
   [hidden] { display: none; }
+
+  /* spending by month */
+  .monthly { margin-bottom: 20px; padding: 16px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+  .monthly h2 { margin: 0; font-size: 17px; }
+  .monthly .note { margin: 2px 0 14px; color: var(--muted); font-size: 13px; }
+  .chart { position: relative; display: grid; grid-template-columns: 52px 1fr; grid-template-rows: 200px auto; }
+  .y-axis, .plot { position: relative; }
+  .y-axis span { position: absolute; right: 8px; transform: translateY(50%); color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .plot { display: flex; align-items: flex-end; border-bottom: 1px solid var(--line); }
+  .gridline { position: absolute; left: 0; right: 0; border-top: 1px solid var(--line); }
+  .month { position: relative; flex: 1; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: center;
+           padding: 0; border: 0; border-radius: 6px 6px 0 0; background: none; cursor: default; font: inherit; color: inherit; }
+  .month:hover, .month:focus-visible { background: var(--hover); outline: none; }
+  .month .bar { width: min(24px, 60%); background: var(--bar); border-radius: 4px 4px 0 0; }
+  .month .peak { margin-bottom: 4px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .x-axis { grid-column: 2; display: flex; }
+  .x-axis span { flex: 1; padding-top: 6px; color: var(--muted); font-size: 12px; text-align: center; white-space: nowrap; }
+  .chart-tooltip { position: absolute; z-index: 1; padding: 6px 10px; background: var(--text); color: var(--card); border-radius: 6px;
+                   font-size: 13px; white-space: nowrap; pointer-events: none; transform: translate(-50%, -100%); }
+  .monthly details { margin-top: 12px; font-size: 14px; }
+  .monthly summary { color: var(--muted); cursor: pointer; }
 </style>
 </head>
 <body>
@@ -70,6 +94,25 @@
       <div class="tile"><span>Statements</span><strong id="statement-count"></strong></div>
     </div>
     <p id="check"></p>
+    <section class="monthly" aria-labelledby="monthly-title">
+      <h2 id="monthly-title">Spending by month</h2>
+      <p class="note">By purchase date. The first and last months may be incomplete, depending on which statements you uploaded.</p>
+      <div class="chart">
+        <div class="y-axis" id="y-axis" aria-hidden="true"></div>
+        <div class="plot" id="plot"></div>
+        <div class="x-axis" id="x-axis" aria-hidden="true"></div>
+        <div class="chart-tooltip" id="chart-tooltip" role="tooltip" hidden></div>
+      </div>
+      <details>
+        <summary>Show as table</summary>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Month</th><th class="amount">Spending</th><th class="amount">Purchases</th></tr></thead>
+            <tbody id="month-rows"></tbody>
+          </table>
+        </div>
+      </details>
+    </section>
     <div class="table-wrap statements">
       <table>
         <thead>
@@ -154,6 +197,7 @@
       .flatMap((s) => s.transactions.map((t) => ({ ...t, source: s.filename })))
       .sort((a, b) => a.date.localeCompare(b.date));
     $("transactions").classList.toggle("single", parsed.length < 2);
+    renderMonthly();
     renderRows();
     $("results").hidden = false;
   }
@@ -178,6 +222,124 @@
   }
 
   $("expenses-only").addEventListener("change", renderRows);
+
+  // --- spending by month ---
+
+  // [{ key: "2026-03", label: "Mar", year: 2026, spending, purchases }, ...], with no gaps:
+  // a month without purchases shows as an empty column, so the time axis stays honest.
+  function monthlyTotals() {
+    const byMonth = new Map();
+    for (const t of allTransactions.filter((t) => EXPENSE_KINDS.includes(t.kind))) {
+      const m = byMonth.get(t.date.slice(0, 7)) ?? { spending: 0, purchases: 0 };
+      m.spending += t.amount;
+      m.purchases += 1;
+      byMonth.set(t.date.slice(0, 7), m);
+    }
+    if (!byMonth.size) return [];
+    const keys = [...byMonth.keys()].sort();
+    let [year, month] = keys[0].split("-").map(Number);
+    const months = [];
+    while (true) {
+      const key = `${year}-${String(month).padStart(2, "0")}`;
+      const date = new Date(year, month - 1, 1);
+      months.push({
+        key, year,
+        label: date.toLocaleString("en-CA", { month: "short" }),
+        name: date.toLocaleString("en-CA", { month: "long", year: "numeric" }),
+        ...(byMonth.get(key) ?? { spending: 0, purchases: 0 }),
+      });
+      if (key === keys.at(-1)) return months;
+      [year, month] = month === 12 ? [year + 1, 1] : [year, month + 1];
+    }
+  }
+
+  // A round axis top and step, e.g. 2,340 -> top 3,000 in steps of 1,000.
+  function niceScale(max) {
+    const rough = max / 4;
+    const magnitude = 10 ** Math.floor(Math.log10(rough || 1));
+    const step = [1, 2, 2.5, 5, 10].map((f) => f * magnitude).find((s) => s >= rough);
+    return { step, top: Math.ceil(max / step) * step || step };
+  }
+
+  const wholeMoney = (n) => new Intl.NumberFormat("en-CA", { style: "currency", currency: "CAD", maximumFractionDigits: 0 }).format(n);
+
+  function renderMonthly() {
+    const months = monthlyTotals();
+    // a little headroom, so the label above the highest month stays inside the chart
+    const { step, top } = niceScale(Math.max(...months.map((m) => m.spending), 0) * 1.1);
+    const peak = months.reduce((a, b) => (b.spending > a.spending ? b : a), months[0]);
+    // label every month when there's room, else every 2nd, 3rd or 6th (about 48px per label)
+    const columnWidth = $("plot").clientWidth / Math.max(months.length, 1);
+    const labelEvery = [1, 2, 3, 6].find((n) => n * columnWidth >= 48) ?? 12;
+
+    const ticks = [];
+    for (let v = 0; v <= top; v += step) ticks.push(v);
+    $("y-axis").replaceChildren(...ticks.map((v) => {
+      const span = document.createElement("span");
+      span.style.bottom = `${(v / top) * 100}%`;
+      span.textContent = wholeMoney(v);
+      return span;
+    }));
+
+    const gridlines = ticks.slice(1).map((v) => {
+      const line = document.createElement("div");
+      line.className = "gridline";
+      line.style.bottom = `${(v / top) * 100}%`;
+      return line;
+    });
+    const columns = months.map((m) => {
+      const column = document.createElement("button");
+      column.type = "button";
+      column.className = "month";
+      column.setAttribute("aria-label", `${m.name}: ${money(m.spending)}, ${m.purchases} purchases`);
+      if (m === peak && m.spending > 0) {
+        const label = document.createElement("span");
+        label.className = "peak";
+        label.textContent = wholeMoney(m.spending);
+        column.append(label);
+      }
+      const bar = document.createElement("div");
+      bar.className = "bar";
+      bar.style.height = `${(m.spending / top) * 100}%`;
+      column.append(bar);
+      for (const event of ["mouseenter", "focus"]) column.addEventListener(event, () => showTooltip(column, m));
+      for (const event of ["mouseleave", "blur"]) column.addEventListener(event, () => ($("chart-tooltip").hidden = true));
+      return column;
+    });
+    $("plot").replaceChildren(...gridlines, ...columns);
+
+    let yearShown = false;
+    $("x-axis").replaceChildren(...months.map((m) => {
+      const span = document.createElement("span");
+      if ((Number(m.key.slice(5)) - 1) % labelEvery === 0) {  // calendar-aligned: Jan, Apr, Jul, Oct for 3
+        const withYear = m.label === "Jan" || !yearShown;  // the year on January, and on the first label
+        span.textContent = withYear ? `${m.label} ${String(m.year).slice(2)}` : m.label;
+        yearShown = true;
+      }
+      return span;
+    }));
+
+    $("month-rows").replaceChildren(...months.map((m) => {
+      const tr = document.createElement("tr");
+      tr.append(cell(m.name), cell(money(m.spending), "amount"), cell(m.purchases, "amount"));
+      return tr;
+    }));
+  }
+
+  // the month labels depend on the chart's width
+  window.addEventListener("resize", () => { if (!$("results").hidden) renderMonthly(); });
+
+  function showTooltip(column, m) {
+    const tooltip = $("chart-tooltip");
+    tooltip.textContent = `${m.name} · ${money(m.spending)} · ${m.purchases} purchase${m.purchases === 1 ? "" : "s"}`;
+    tooltip.hidden = false;
+    const chart = tooltip.parentElement.getBoundingClientRect();
+    const box = column.querySelector(".bar").getBoundingClientRect();
+    const half = tooltip.offsetWidth / 2;
+    const center = box.left + box.width / 2 - chart.left;
+    tooltip.style.left = `${Math.min(Math.max(center, half), chart.width - half)}px`;  // keep it inside the card
+    tooltip.style.top = `${box.top - chart.top - 8}px`;
+  }
 
   function setStatus(message, isError = false) {
     $("status").textContent = message;
