@@ -50,6 +50,7 @@
   td.description { white-space: normal; min-width: 200px; }
   .statements { margin-bottom: 20px; }
   .statements td.error { color: var(--bad); white-space: normal; }
+  .statements td.duplicate { color: var(--muted); white-space: normal; }
   .source { max-width: 170px; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 14px; }
   table.single .source { display: none; }
   [hidden] { display: none; }
@@ -160,6 +161,12 @@
       tr.append(cell(s.filename, "description"), reason);
       return tr;
     }
+    if (s.duplicateOf) {
+      const reason = cell(`Same statement as ${s.duplicateOf}, so it isn't counted again.`, "duplicate");
+      reason.colSpan = 6;
+      tr.append(cell(s.filename, "description"), reason);
+      return tr;
+    }
     tr.append(
       cell(s.filename, "description"),
       cell(s.summary.layout ?? "–"),
@@ -177,8 +184,27 @@
     return summary.gap == null ? "⚠ No" : `⚠ Off by ${money(Math.abs(summary.gap))}`;
   }
 
+  // The same statement uploaded twice, even under another file name: same bank,
+  // same balances, same transactions.
+  function fingerprint(s) {
+    const { layout, opening_balance, closing_balance } = s.summary;
+    return JSON.stringify([layout, opening_balance, closing_balance,
+                           s.transactions.map((t) => [t.date, t.amount, t.description])]);
+  }
+
+  // Mark every later copy of a statement with the file name of the first one.
+  function markDuplicates() {
+    const firstWith = new Map();
+    for (const s of statements.filter((s) => !s.error)) {
+      const key = fingerprint(s);
+      s.duplicateOf = firstWith.get(key);
+      if (!firstWith.has(key)) firstWith.set(key, s.filename);
+    }
+  }
+
   function showResults() {
-    const parsed = statements.filter((s) => !s.error);
+    markDuplicates();
+    const parsed = statements.filter((s) => !s.error && !s.duplicateOf);
     const unbalanced = parsed.filter((s) => !s.summary.reconciled).length;
 
     $("spending").textContent = money(parsed.reduce((sum, s) => sum + s.summary.total_spending, 0));
@@ -368,7 +394,11 @@
     }));
 
     const failed = statements.filter((s) => s.error).length;
-    setStatus(failed ? `Couldn't read ${failed} of ${files.length} statements.` : "", failed > 0);
+    const duplicates = statements.filter((s) => s.duplicateOf).length;
+    setStatus([
+      failed ? `Couldn't read ${failed} of ${files.length} statements.` : "",
+      duplicates ? `Skipped ${duplicates} duplicate statement${duplicates > 1 ? "s" : ""}.` : "",
+    ].filter(Boolean).join(" "), failed > 0);
     $("submit").disabled = false;
   });
 
